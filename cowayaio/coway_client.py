@@ -12,7 +12,6 @@ from zoneinfo import ZoneInfo
 
 from bs4 import BeautifulSoup
 from aiohttp import ClientResponse, ClientSession
-from http.cookies import SimpleCookie
 from yarl import URL
 
 from cowayaio.constants import (
@@ -68,8 +67,7 @@ class CowayClient:
 
     async def login(self) -> None:
 
-        login_url, cookies = await self._get_login_cookies()
-        auth_code = await self._get_auth_code(login_url, cookies)
+        auth_code = await self._get_auth_code()
         self.access_token, self.refresh_token = await self._get_token(auth_code)
         # Token expires in 1 hour
         self.token_expiration = datetime.now() + timedelta(seconds=3600)
@@ -79,124 +77,84 @@ class CowayClient:
         self.country_code = await self._get_country_code()
         self.places = await self._get_places()
 
-    async def _get_login_cookies(self) -> tuple[str, SimpleCookie]:
-        """Get openid-connect login url and associated cookies."""
+    async def _get_auth_code(self) -> str:
+        """Sign in to Coway's R2 login service and return the auth code."""
 
-        LOGGER.debug(f'Getting Coway login cookies for {self.username}')
-        response, html_page = await self._get(Endpoint.OAUTH_URL)
-        LOGGER.debug(f'Login cookies response: {response}')
-        if (status := response.status) != 200:
-            error = response.reason
-            if status == 503:
-                raise ServerMaintenance(
-                    f'Coway Servers are undergoing maintenance. Response: {error}'
-                )
-            raise CowayError(
-                f'Coway API error while fetching login page. Status: {status}, Reason: {error}'
-            )
-        cookies = response.cookies
-        soup = BeautifulSoup(html_page, 'html.parser')
-        try:
-            login_url = soup.find('form', id='kc-form-login').get('action')
-            LOGGER.debug(f'Login URL obtained: {login_url}')
-        except AttributeError:
-            raise CowayError(f'Coway API error: Coway servers did not return a valid Login URL. Retrying now.')
-        return login_url, cookies
+        headers = {'User-Agent': Header.USER_AGENT}
+        await self._get_login_cookies(headers)
 
-    async def _get_auth_code(self, login_url: str, cookies: SimpleCookie) -> str:
-        """Get auth code"""
+        oauth_url = URL(Endpoint.NO_PASS_SKIP_OAUTH.value)
+        domain_cookies = self._session.cookie_jar.filter_cookies(oauth_url)
+        xsrf_value = getattr(domain_cookies.get('cwxsrf'), 'value', None)
+        if xsrf_value is None:
+            raise CowayError("CSRF token was not returned by Coway servers")
 
-        headers = {
-            'Content-Type': 'application/x-www-form-urlencoded',
+        login_headers = {
+            'Content-Type': Header.CONTENT_JSON,
             'User-Agent': Header.USER_AGENT,
+            'x-xsrf-token': xsrf_value,
         }
-        data = {
-            'clientName': Parameter.CLIENT_NAME,
-            'termAgreementStatus': '',
-            'idp': '',
+        login_data = {
             'username': self.username,
             'password': self.password,
-            'rememberMe': 'on'
-        }
-
-        no_pass_skip_data = {
-            'username': self.username,
-            'password': self.password,
-            "is_remember_me": True,
-            "client_id": Parameter.CLIENT_ID,
-            "redirect_uri": Endpoint.REDIRECT_URL,
-        }
-
-        password_skip_data = {
-            'cmd': 'change_next_time',
-            'checkPasswordNeededYn': 'Y',
-            'current_password': '',
-            'new_password': '',
-            'new_password_confirm': ''
+            'is_remember_me': True,
+            'client_id': Parameter.CLIENT_ID,
+            'redirect_uri': Endpoint.REDIRECT_URL,
         }
 
         LOGGER.debug(f'Obtaining auth code for {self.username}')
-        response, password_skip_init = await self._post(login_url, cookies, headers, data)
-        LOGGER.debug(f'Auth code response: {response}, received password change notice: {password_skip_init}')
+        async with self._session.post(
+            url=Endpoint.NO_PASS_SKIP_AUTH,
+            headers=login_headers,
+            json=login_data,
+            timeout=self.timeout
+        ) as resp:
+            status = resp.status
+            try:
+                body = await resp.json(content_type=None)
+            except ValueError:
+                body = None
 
-        pass_skip_response: str | ClientResponse | None = None
-        no_skip_url: str | None = None
-        code: str | None = None
+        if not isinstance(body, dict):
+            raise CowayError(f'Unexpected response from Coway login. Status: {status}')
+        if status != 200:
+            self._raise_login_error(status, body.get('code'))
 
-        if password_skip_init:
-            pass_skip_response, password_skip_init = await self._post(response, cookies, headers, password_skip_data)
-            LOGGER.debug(f'Auth code skip password response: {pass_skip_response}')
-        else:
-            await self._no_pass_skip_cookies(headers)
-            oauth_url = URL(Endpoint.NO_PASS_SKIP_OAUTH.value)
-            domain_cookies = self._session.cookie_jar.filter_cookies(oauth_url)
-            xsrf_value = getattr(domain_cookies.get('cwxsrf'), 'value', None)
-            if xsrf_value is None:
-                raise CowayError(
-                    "CSRF token was not returned by Coway servers"
-                )
-            no_pass_skip_headers = {
-                'Content-Type': Header.CONTENT_JSON,
-                'User-Agent': Header.USER_AGENT,
-                'x-xsrf-token': xsrf_value,
-            }
-            LOGGER.debug(
-                f'Fetching Auth code with no_skip_password from {Endpoint.NO_PASS_SKIP_AUTH}'
-            )
-            async with self._session.post(
-                url=Endpoint.NO_PASS_SKIP_AUTH,
-                headers=no_pass_skip_headers,
-                json=no_pass_skip_data,
-                timeout=self.timeout
-            ) as resp:
-                LOGGER.debug(f'Auth code no skip password response: {resp}')
-                if resp.status != 200:
-                    raise CowayError(
-                        'Failed to fetch Auth code when password change is not required'
-                    )
-                no_skip_json = await resp.json()
-                no_skip_url = no_skip_json.get('redirect_uri')
-
-        if pass_skip_response:
-            auth_url = urlparse(pass_skip_response.url.human_repr())
-            parsed_params = parse_qs(auth_url.query)
-            code = parsed_params.get('code', [None])[0]
-        else:
-            if no_skip_url:
-                auth_url = urlparse(no_skip_url)
-                parsed_params = parse_qs(auth_url.query)
-                code = parsed_params.get('code', [None])[0]
-        if code is None:
+        steps = body.get('steps') or []
+        if 'required_renew_password' in steps and not self.skip_password_change:
+            raise PasswordExpired("Coway servers are requesting a password change as the password on this account hasn't been changed for 60 days or more.")
+        pending = [step for step in steps if step != 'required_renew_password']
+        if pending:
             raise CowayError(
-                f'No auth code found in response '
-                f'URL {pass_skip_response if pass_skip_response else no_skip_json}'
+                f'Coway requires action on this account before login: {", ".join(pending)}. '
+                f'Sign in with the IoCare+ app to complete it.'
             )
+
+        redirect_url = body.get('redirect_uri') or ''
+        code = parse_qs(urlparse(redirect_url).query).get('code', [None])[0]
+        if code is None:
+            raise CowayError('No auth code found in Coway login response')
         return code
 
-    async def _no_pass_skip_cookies(self, headers: dict[str, Any]) -> None:
-        """Handle fetching cookies if password change notice isn't encountered """
+    @staticmethod
+    def _raise_login_error(status: int, error_code: str | None) -> None:
+        """Raise the exception matching a failed login response."""
 
-        # Must clear the cookies obtained from the initial login check
+        if error_code == 'INVALID_CREDENTIAL':
+            raise AuthError('Coway API authentication error: Invalid username/password.')
+        if error_code in ('ACCOUNT_TEMPORARILY_LOCKED', 'IP_TEMPORARILY_LOCKED'):
+            raise RateLimited(f'Coway has temporarily blocked logins: {error_code}')
+        if error_code in ('RECAPTCHA_REQUIRED', 'INVALID_RECAPTCHA_RESPONSE'):
+            raise CowayError(
+                'Coway is asking for a reCAPTCHA, which this client cannot complete. '
+                'Sign in with the IoCare+ app or wait before trying again.'
+            )
+        raise CowayError(f'Coway login failed. Status: {status}, Code: {error_code}')
+
+    async def _get_login_cookies(self, headers: dict[str, Any]) -> None:
+        """Start an OpenID Connect session to obtain the login cookies."""
+
+        # Coway will not issue a new login session while old cookies are present
         self._session.cookie_jar.clear()
         data = {
             'response_type': 'code',
@@ -214,12 +172,14 @@ class CowayClient:
                 params=data,
                 timeout=self.timeout
         ) as response:
-            if response.status != 200:
-                error = await response.text()
-                raise CowayError(
-                    f'Failed to get cookies during "No Password change required" scenario: {error}'
+            if response.status == 503:
+                raise ServerMaintenance(
+                    f'Coway Servers are undergoing maintenance. Response: {response.reason}'
                 )
-            return
+            if response.status != 200:
+                raise CowayError(
+                    f'Coway API error while fetching login page. Status: {response.status}, Reason: {response.reason}'
+                )
 
     async def _get_token(self, auth_code: str) -> tuple[str, str]:
         """Get access token and refresh token."""
@@ -1112,64 +1072,6 @@ class CowayClient:
 
 
 #####################################################################################################################################################
-
-    async def _get(self, url: str) -> tuple[ClientResponse, str]:
-        """Make GET API call to Coway's servers."""
-
-        headers = {
-            'user-agent': Header.USER_AGENT,
-            'accept': Header.ACCEPT,
-            'accept-language': Header.ACCEPT_LANG
-        }
-
-        params = {
-            'auth_type': 0,
-            'response_type': 'code',
-            'client_id': Parameter.CLIENT_ID,
-            'redirect_uri': Endpoint.REDIRECT_URL,
-            'ui_locales': 'en'
-        }
-        # Clear cookie jar in case login has already occurred once
-        # in the current session. If not cleared, Coway will not return
-        # the login form for subsequent login attempts.
-        self._session.cookie_jar.clear()
-        LOGGER.debug(
-            f'Sending request to endpoint {url}'
-        )
-        async with self._session.get(url, headers=headers, params=params, timeout=self.timeout) as resp:
-            html_page = await resp.text()
-            return resp, html_page
-
-    async def _post(self, url: str, cookies: SimpleCookie, headers: dict[str, Any], data: dict[str, Any]) -> tuple[str | ClientResponse, bool]:
-        """Make POST API call to for authentication endpoint."""
-
-        async with self._session.post(url, cookies=cookies, headers=headers, data=data, timeout=self.timeout) as resp:
-            if resp.content_type == 'text/html':
-                html_page = await resp.text()
-                soup = BeautifulSoup(html_page, 'html.parser')
-                page_title = soup.find('title').string
-                if page_title is not None:
-                    if page_title == 'Coway - Password change message':
-                        if self.skip_password_change:
-                            form_url = soup.find('form', id='kc-password-change-form').get('action')
-                            password_skip_init = True
-                            return form_url, password_skip_init
-                        else:
-                            raise PasswordExpired("Coway servers are requesting a password change as the password on this account hasn't been changed for 60 days or more.")
-                    else:
-                        error_message = soup.find('p', class_="member_error_msg")
-                        if error_message and error_message.text == 'Your ID or password is incorrect.':
-                            raise AuthError(
-                                f'Coway API authentication error: Invalid username/password.'
-                            )
-                        else:
-                            return resp, False
-                else:
-                    password_skip_init = False
-                    return resp, password_skip_init
-            else:
-                password_skip_init = False
-                return resp, password_skip_init
 
     async def _post_endpoint(self, data: dict[str, str]) -> dict[str, Any]:
         """Used exclusively by _get_token function."""
